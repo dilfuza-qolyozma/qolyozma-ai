@@ -1,7 +1,8 @@
 import io
 import json
 import os
-from fastapi import FastAPI, File, UploadFile, HTTPException
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from google import genai
 from google.genai import types
@@ -29,7 +30,7 @@ Agar biror qism noaniq bo'lsa, taxminiy o'qilishini [...] belgisi bilan ko'rsati
 
 
 def get_gemini_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
         raise HTTPException(
             status_code=500,
@@ -56,61 +57,90 @@ async def serve_home():
 
 @app.post("/analyze")
 async def analyze_manuscript(file: UploadFile = File(...)):
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Fayl bo'sh.")
-
-    filename = (file.filename or "").lower()
-    content_type = (file.content_type or "").lower()
-    client = get_gemini_client()
-    contents = []
-
-    if content_type.startswith("image/") or filename.endswith(
-        (".png", ".jpg", ".jpeg", ".webp")
-    ):
-        try:
-            image = Image.open(io.BytesIO(content))
-            contents.append(image)
-        except Exception:
-            raise HTTPException(status_code=400, detail="Rasm faylini o'qib bo'lmadi.")
-    elif content_type == "application/pdf" or filename.endswith(".pdf"):
-        extracted_text = extract_pdf_text(content)
-        if extracted_text:
-            contents.append(
-                f"Quyida PDF fayldan olingan matn berilgan:\n\n{extracted_text}"
+    try:
+        content = await file.read()
+        if not content:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Fayl bo'sh."},
             )
+
+        filename = (file.filename or "").lower()
+        content_type = (file.content_type or "").lower()
+        client = get_gemini_client()
+        contents = []
+
+        if content_type.startswith("image/") or filename.endswith(
+            (".png", ".jpg", ".jpeg", ".webp")
+        ):
+            try:
+                image = Image.open(io.BytesIO(content))
+                if image.mode not in ("RGB", "L"):
+                    image = image.convert("RGB")
+                contents.append(image)
+            except Exception as e:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": f"Rasm faylini o'qib bo'lmadi: {str(e)}"},
+                )
+        elif content_type == "application/pdf" or filename.endswith(".pdf"):
+            try:
+                extracted_text = extract_pdf_text(content)
+            except Exception as e:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": f"PDF faylni o'qib bo'lmadi: {str(e)}"},
+                )
+
+            if extracted_text:
+                contents.append(
+                    f"Quyida PDF fayldan olingan matn berilgan:\n\n{extracted_text}"
+                )
+            else:
+                contents.append(
+                    types.Part.from_bytes(data=content, mime_type="application/pdf")
+                )
         else:
-            contents.append(
-                types.Part.from_bytes(data=content, mime_type="application/pdf")
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Faqat rasm (JPG, PNG, WEBP) yoki PDF fayl yuklang."},
             )
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="Faqat rasm (JPG, PNG, WEBP) yoki PDF fayl yuklang.",
+
+        contents.append(PROMPT)
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2,
+            ),
         )
 
-    contents.append(PROMPT)
+        raw_text = (response.text or "").strip()
+        try:
+            parsed = json.loads(raw_text)
+            return JSONResponse(content=parsed)
+        except json.JSONDecodeError:
+            return JSONResponse(
+                content={
+                    "arabic_text": "",
+                    "transliteration": raw_text,
+                    "translation": "",
+                    "glossary": [],
+                }
+            )
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.2,
-        ),
-    )
-
-    raw_text = (response.text or "").strip()
-    try:
-        parsed = json.loads(raw_text)
-        return JSONResponse(content=parsed)
-    except json.JSONDecodeError:
+    except HTTPException as http_exc:
         return JSONResponse(
-            content={
-                "arabic_text": "",
-                "transliteration": raw_text,
-                "translation": "",
-                "glossary": [],
-            }
-      )
+            status_code=http_exc.status_code,
+            content={"detail": http_exc.detail},
+        )
+    except Exception as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Serverda xatolik yuz berdi: {str(exc)}"},
+
+          
+        )
       
